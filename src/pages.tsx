@@ -2,11 +2,14 @@ import {useEffect,useState,createContext,useContext,type ReactNode} from 'react'
 import readXlsxFile from 'read-excel-file'
 import {supabase} from './lib/supabase'
 import {openStored} from './lib/storage'
-import {download,parseCsv,parseDate,toCsv,toRecords} from './lib/csv'
+import {allRows,newest} from './lib/rows'
+import {cellText,download,isImportable,parseCsv,toCsv,toInsert,toRecords,type ImportRecord} from './lib/csv'
 
 export type Prof={id:string;full_name:string|null;role:string;referral_code:string|null}
 export const Ctx=createContext<{profiles:Prof[];me:Prof;reload:()=>void}>(null as never)
 const useCtx=()=>useContext(Ctx)
+const parseQty=(s:string):number|null=>/^\d+$/.test(s.trim())?Number(s):null
+const BAD_QTY='Quantité invalide : nombre entier attendu.'
 const nm=(ps:Prof[],id:string|null)=>ps.find(p=>p.id===id)?.full_name??(id?id.slice(0,6):'—')
 const today=()=>new Date().toLocaleDateString('sv')
 const plus=(n:number)=>new Date(Date.now()+n*864e5).toLocaleDateString('sv')
@@ -17,6 +20,7 @@ const num=(n:number)=>n.toLocaleString('fr-FR')
 const ST:[string,string][]=[['planifiee','Planifiée'],['en_cours','En cours'],['terminee','Terminée'],['a_replanifier','À replanifier']]
 const lab=(s:string)=>ST.find(x=>x[0]===s)?.[1]??s
 const REWARD=100
+const ROWS_STEP=200 // lignes ajoutées à chaque « Afficher plus »
 
 function useQ<T>(fn:()=>PromiseLike<{data:unknown[]|null;error:{message:string}|null}>,deps:unknown[]=[]){
   const[r,setR]=useState<T[]|null>(null),[err,setErr]=useState('')
@@ -37,7 +41,7 @@ type Doc={id:string;tech_id:string;type:string;title:string;issued_on:string|nul
 type Stk={id:string;name:string;barcode:string;qty:number;assigned_to:string|null}
 export function Dashboard(){
   const{profiles}=useCtx(),t=today()
-  const iv=useQ<Int>(()=>supabase.from('interventions').select('id,client,scheduled_at,status,assigned_to').limit(2000))
+  const iv=useQ<Int>(()=>allRows<Int>('interventions','id,client,scheduled_at,status,assigned_to'))
   const docs=useQ<Doc>(()=>supabase.from('documents').select('id,tech_id,type,title,expires_on').not('expires_on','is',null).lte('expires_on',plus(30)).order('expires_on'))
   const stock=useQ<Stk>(()=>supabase.from('stock_items').select('id,name,qty,assigned_to').lte('qty',2))
   const all=iv.r??[],td=all.filter(i=>dayOf(i.scheduled_at)===t),late=all.filter(i=>dayOf(i.scheduled_at)<t&&i.status!=='terminee'&&i.status!=='a_replanifier')
@@ -54,9 +58,9 @@ export function Dashboard(){
 
 /* ---------- Interventions ---------- */
 export function Interventions(){
-  const{profiles}=useCtx(),{r,err,load}=useQ<Int>(()=>supabase.from('interventions').select('*').order('scheduled_at',{ascending:false}).limit(2000))
+  const{profiles}=useCtx(),{r,err,load}=useQ<Int>(()=>allRows<Int>('interventions','*',newest('scheduled_at')))
   const[q,setQ]=useState(''),[st,setSt]=useState(''),[tech,setTech]=useState(''),[from,setFrom]=useState(''),[to,setTo]=useState(''),[modal,setModal]=useState<''|'new'|'import'>(''),[msg,setMsg]=useState('')
-  const[detail,setDetail]=useState<Int|null>(null)
+  const[detail,setDetail]=useState<Int|null>(null),[shown,setShown]=useState(ROWS_STEP)
   const rows=(r??[]).filter(i=>(!st||i.status===st)&&(!tech||(tech==='none'?!i.assigned_to:i.assigned_to===tech))&&(!from||dayOf(i.scheduled_at)>=from)&&(!to||dayOf(i.scheduled_at)<=to)&&`${i.client} ${i.city} ${i.ref} ${i.address}`.toLowerCase().includes(q.toLowerCase()))
   const upd=async(id:string,x:Partial<Int>)=>{const{error}=await supabase.from('interventions').update(x).eq('id',id);setMsg(error?.message??'');load()}
   const del=async(id:string)=>{if(!confirm('Supprimer cette intervention ?'))return;const{error}=await supabase.from('interventions').delete().eq('id',id);setMsg(error?.message??'');load()}
@@ -68,11 +72,12 @@ export function Interventions(){
       <select value={tech} onChange={e=>setTech(e.target.value)}><option value="">Tous les techniciens</option><option value="none">Non assignées</option>{profiles.map(p=><option key={p.id} value={p.id}>{p.full_name??p.id.slice(0,6)}</option>)}</select>
       <input type="date" value={from} onChange={e=>setFrom(e.target.value)} aria-label="Du"/><input type="date" value={to} onChange={e=>setTo(e.target.value)} aria-label="Au"/></div>
     <Err e={err||msg}/><div className="card"><table className="tbl"><thead><tr><th>Date</th><th>Client</th><th>Adresse</th><th>Technicien</th><th>Statut</th><th/></tr></thead><tbody>
-      {rows.map(i=><tr key={i.id}><td>{dayOf(i.scheduled_at)}<div className="mute">{hhmm(i.scheduled_at)}</div></td><td><b>{i.client}</b><div className="mute">{i.ref}</div></td><td>{[i.address,i.city].filter(Boolean).join(', ')}</td>
+      {rows.slice(0,shown).map(i=><tr key={i.id}><td>{dayOf(i.scheduled_at)}<div className="mute">{hhmm(i.scheduled_at)}</div></td><td><b>{i.client}</b><div className="mute">{i.ref}</div></td><td>{[i.address,i.city].filter(Boolean).join(', ')}</td>
         <td><TechSel v={i.assigned_to} set={x=>upd(i.id,{assigned_to:x})} blank="Non assignée"/></td>
         <td><select value={i.status} onChange={e=>upd(i.id,{status:e.target.value})}>{ST.map(([k,l])=><option key={k} value={k}>{l}</option>)}</select></td>
         <td><button className="ghost" onClick={()=>setDetail(i)}>Détails</button> <button className="ghost" onClick={()=>del(i.id)}>Supprimer</button></td></tr>)}</tbody></table>
-      {r&&!rows.length&&<p className="mute">Aucune intervention.</p>}<p className="mute">{rows.length} ligne(s)</p></div>
+      {r&&!rows.length&&<p className="mute">Aucune intervention.</p>}<p className="mute">{rows.length} ligne(s)</p>
+      {rows.length>shown&&<button className="ghost" onClick={()=>setShown(shown+ROWS_STEP)}>Afficher plus ({rows.length-shown} restante(s))</button>}</div>
     {modal==='new'&&<Modal title="Nouvelle intervention" onClose={()=>setModal('')}><NewInt onDone={done}/></Modal>}
     {modal==='import'&&<Modal title="Importer des interventions" onClose={()=>setModal('')}><Import onDone={done}/></Modal>}
     {detail&&<Modal title={`Détails · ${detail.client}`} onClose={()=>setDetail(null)}>
@@ -111,23 +116,18 @@ function NewInt({onDone}:{onDone:()=>void}){
     {inp('notes','Commentaire technicien')}<Err e={err}/><button onClick={save}>Créer</button></>
 }
 function Import({onDone}:{onDone:()=>void}){
-  const[recs,setRecs]=useState<ReturnType<typeof toRecords>>([]),[tech,setTech]=useState<string|null>(null),[err,setErr]=useState('')
+  const[recs,setRecs]=useState<ImportRecord[]>([]),[tech,setTech]=useState<string|null>(null),[err,setErr]=useState(''),[busy,setBusy]=useState(false)
   const onFile=async(f?:File)=>{if(!f)return;setErr('')
-    try{const rows=/\.xlsx$/i.test(f.name)?(await readXlsxFile(f)).map(r=>r.map(c=>c instanceof Date?c.toLocaleDateString('sv'):String(c??''))):parseCsv(await f.text());setRecs(toRecords(rows))}catch{setErr('Fichier illisible (.xlsx ou .csv).')}}
-  const good=recs.filter(r=>r.client&&parseDate(r.date))
-  const go=async()=>{const{error}=await supabase.from('interventions').insert(good.map(r=>{
-    const details=r.details??{}
-    const start=r.time.trim()
-    const time=/^\d{1,2}:\d{2}/.test(start)?start.padStart(5,'0'): /^\d{1,2}$/.test(start)?`${start.padStart(2,'0')}:00`:'09:00'
-    return{ref:r.ref||null,client:r.client,address:r.address||null,city:r.city||null,
-    postal_code:details['code postal']||null,
-    scheduled_at:new Date(`${parseDate(r.date)}T${time}`).toISOString(),assigned_to:tech,details:Object.keys(details).length?details:null}
-  }));if(error)return setErr(error.message);onDone()}
+    try{const rows=/\.xlsx$/i.test(f.name)?(await readXlsxFile(f)).map(r=>r.map(cellText)):parseCsv(await f.text());setRecs(toRecords(rows))}catch{setErr('Fichier illisible (.xlsx ou .csv).')}}
+  const good=recs.filter(isImportable)
+  const go=async()=>{setErr('');setBusy(true)
+    const{error}=await supabase.from('interventions').insert(good.map(r=>toInsert(r,tech)))
+    setBusy(false);if(error)return setErr(error.message);onDone()}
   return <><p className="mute">Colonnes reconnues : client/occupant, adresse logement/adresse, ville, date RDV, heure de début, référence dossier, ainsi que tous les autres champs détaillés.</p>
     <label>Fichier .xlsx ou .csv<input type="file" accept=".xlsx,.csv" onChange={e=>onFile(e.target.files?.[0])}/></label>
     <label>Assigner à<TechSel v={tech} set={setTech} blank="Non assignée"/></label>
-    {recs.length>0&&<p><b>{good.length}</b> ligne(s) valide(s) sur {recs.length}{good.length<recs.length&&<span className="err"> — {recs.length-good.length} ignorée(s) (client ou date manquant)</span>}</p>}
-    <Err e={err}/><button disabled={!good.length} onClick={go}>Importer {good.length||''} intervention(s)</button></>
+    {recs.length>0&&<p><b>{good.length}</b> ligne(s) valide(s) sur {recs.length}{good.length<recs.length&&<span className="err"> — {recs.length-good.length} ignorée(s) (client manquant, date ou heure illisible)</span>}</p>}
+    <Err e={err}/><button disabled={!good.length||busy} onClick={go}>Importer {good.length||''} intervention(s)</button></>
 }
 
 /* ---------- PV ---------- */
@@ -175,8 +175,10 @@ export function Stock(){
   const{r,err,load}=useQ<Stk>(()=>supabase.from('stock_items').select('*').order('name'))
   const blank={name:'',barcode:'',qty:'',assigned:null as string|null},[f,setF]=useState(blank),[msg,setMsg]=useState(''),{profiles}=useCtx()
   const add=async()=>{if(!f.name.trim()||!f.barcode.trim())return setMsg('Nom et code-barres obligatoires.')
-    const{error}=await supabase.from('stock_items').insert({name:f.name,barcode:f.barcode.trim(),qty:Math.max(0,Math.floor(+f.qty||0)),assigned_to:f.assigned});if(error)return setMsg(error.message);setMsg('');setF(blank);load()}
-  const setQty=async(id:string,v:string)=>{const{error}=await supabase.from('stock_items').update({qty:Math.max(0,Math.floor(+v||0))}).eq('id',id);setMsg(error?.message??'');load()}
+    const qty=f.qty.trim()===''?0:parseQty(f.qty);if(qty===null)return setMsg(BAD_QTY)
+    const{error}=await supabase.from('stock_items').insert({name:f.name,barcode:f.barcode.trim(),qty,assigned_to:f.assigned});if(error)return setMsg(error.message);setMsg('');setF(blank);load()}
+  const setQty=async(id:string,v:string)=>{const qty=parseQty(v);if(qty===null)return setMsg(BAD_QTY)
+    const{error}=await supabase.from('stock_items').update({qty}).eq('id',id);setMsg(error?.message??'');load()}
   const del=async(id:string)=>{if(!confirm('Supprimer cet article ?'))return;await supabase.from('stock_items').delete().eq('id',id);load()}
   return <><h1>Stock</h1><div className="card"><h2>Confier du matériel</h2><div className="filters"><input placeholder="Nom" value={f.name} onChange={e=>setF({...f,name:e.target.value})}/><input placeholder="Code-barres" value={f.barcode} onChange={e=>setF({...f,barcode:e.target.value})}/>
     <input placeholder="Quantité" inputMode="numeric" value={f.qty} onChange={e=>setF({...f,qty:e.target.value})}/><TechSel v={f.assigned} set={x=>setF({...f,assigned:x})} blank="Non assigné"/><button onClick={add}>Ajouter</button></div></div>
@@ -199,7 +201,7 @@ export function Documents(){
 type Inv={id:string;tech_id:string;number:string;client:string;amount:number;status:string;created_at:string}
 const IS:[string,string][]=[['brouillon','Brouillon'],['envoyee','Envoyée'],['payee','Payée']]
 export function Factures(){
-  const{profiles}=useCtx(),{r,err,load}=useQ<Inv>(()=>supabase.from('invoices').select('*').order('created_at',{ascending:false})),[msg,setMsg]=useState('')
+  const{profiles}=useCtx(),{r,err,load}=useQ<Inv>(()=>allRows<Inv>('invoices','*',newest('created_at'))),[msg,setMsg]=useState('')
   const set=async(id:string,status:string)=>{const{error}=await supabase.from('invoices').update({status}).eq('id',id);setMsg(error?.message??'');load()}
   const sum=(s:string)=>(r??[]).filter(i=>i.status===s).reduce((a,i)=>a+Number(i.amount),0)
   const exp=()=>download('factures.csv',toCsv([['Numéro','Date','Technicien','Client','Montant','Statut'],...(r??[]).map(i=>[i.number,dayOf(i.created_at),nm(profiles,i.tech_id),i.client,i.amount,IS.find(s=>s[0]===i.status)?.[1]??i.status])]))
@@ -213,7 +215,7 @@ export function Factures(){
 /* ---------- Apporteurs ---------- */
 type Ref={id:string;referrer_id:string;kind:string;paid:boolean;created_at:string}
 export function Apporteurs(){
-  const{profiles}=useCtx(),{r,err,load}=useQ<Ref>(()=>supabase.from('referrals').select('*').order('created_at',{ascending:false})),[msg,setMsg]=useState('')
+  const{profiles}=useCtx(),{r,err,load}=useQ<Ref>(()=>allRows<Ref>('referrals','*',newest('created_at'))),[msg,setMsg]=useState('')
   const add=async(id:string,kind:string)=>{const{error}=await supabase.from('referrals').insert({referrer_id:id,kind});setMsg(error?.message??'');load()}
   const pay=async(id:string,paid:boolean)=>{const{error}=await supabase.from('referrals').update({paid}).eq('id',id);setMsg(error?.message??'');load()}
   const all=r??[]

@@ -7,8 +7,10 @@ const money=(v:string)=>(c:string)=>norm(c)===v
 
 const fx=vi.hoisted(()=>({data:{} as Record<string,any[]>,uid:'a1',session:true,profilesError:'',signedError:'',writes:[] as {table:string;op:string;args:any[]}[]}))
 vi.mock('../src/lib/supabase',()=>{
-  const chain=(t:string)=>{const p:any=new Proxy(function(){},{get:(_,k:string)=>{
-    if(k==='then')return(res:any,rej:any)=>Promise.resolve(t==='profiles'&&fx.profilesError?{data:null,error:{message:fx.profilesError}}:{data:fx.data[t]??[],error:null}).then(res,rej)
+  const PAGE=1000 // plafond par défaut de Supabase
+  const chain=(t:string)=>{let after='';const p:any=new Proxy(function(){},{get:(_,k:string)=>{
+    if(k==='then')return(res:any,rej:any)=>Promise.resolve(t==='profiles'&&fx.profilesError?{data:null,error:{message:fx.profilesError}}:{data:(fx.data[t]??[]).filter(r=>!after||r.id>after).slice(0,PAGE),error:null}).then(res,rej)
+    if(k==='gt')return(_:string,v:string)=>{after=v;return p}
     if(['insert','update','upsert','delete'].includes(k))return(...args:any[])=>{fx.writes.push({table:t,op:k,args});return p}
     return()=>p},apply:()=>p});return p}
   return{supabase:{from:chain,
@@ -47,6 +49,19 @@ describe('tableau de bord',()=>{
   it('compteurs, techniciens, documents à renouveler, stock bas',async()=>{
     visit('#/');await text('sur 3 au total');await text('Kbis Tech');await text('Assurance vieille');await text('Stock bas (2 ou moins)');await text('Vanne')})
 })
+describe('plus de 1000 lignes',()=>{
+  const many=(n:number,f:(i:number)=>object)=>Array.from({length:n},(_,i)=>({id:String(i).padStart(6,'0'),...f(i)}))
+  it('tableau de bord : le total compte tout',async()=>{
+    fx.data.interventions=many(2500,()=>({client:'C',scheduled_at:iso(0),status:'planifiee',assigned_to:null}));visit('#/');await text('sur 2500 au total')})
+  it('interventions : tout est compté, trié, et affiché par tranches',async()=>{
+    fx.data.interventions=many(1205,i=>({client:'Client '+i,ref:null,address:null,city:null,scheduled_at:new Date(Date.UTC(2026,0,1)+i*864e5).toISOString(),status:'planifiee',assigned_to:null}))
+    visit('#/interventions');await text('1205 ligne(s)');const rows=()=>screen.getAllByRole('row').length-1
+    expect(rows()).toBe(200);expect(screen.getByText('Client 1204')).toBeTruthy();expect(screen.queryByText('Client 0')).toBeNull()
+    fireEvent.click(screen.getByText(/Afficher plus/));expect(rows()).toBe(400)},20000)
+  it('factures : les montants additionnent tout',async()=>{
+    fx.data.invoices=many(1500,i=>({tech_id:'t1',number:'F-'+i,client:'C',amount:2,status:'payee',created_at:iso(0)}));visit('#/factures')
+    await waitFor(()=>expect(screen.getAllByText(money('3 000,00 €')).length).toBeGreaterThan(0),{timeout:15000})},20000)
+})
 describe('interventions',()=>{
   it('liste, recherche, filtres statut et technicien',async()=>{
     visit('#/interventions');await text('Mme Lefèvre');await text('3 ligne(s)')
@@ -83,7 +98,8 @@ describe('interventions',()=>{
     fireEvent.change(screen.getByLabelText('Assigner à'),{target:{value:'t1'}});fireEvent.click(screen.getByText(/Importer 8 intervention/))
     await waitFor(()=>expect(last()).toMatchObject({table:'interventions',op:'insert'}))
     const rows=last().args[0];expect(rows).toHaveLength(8);expect(rows[0]).toMatchObject({client:'Mme Lefèvre',city:'Rouen',ref:'TEST-X01',assigned_to:'t1'})
-    expect(new Date(rows[0].scheduled_at).getTime()).toBe(new Date('2026-11-16T08:30').getTime());expect(rows[6].address).toBe('Résidence Les Pins; bât. B')})
+    expect(new Date(rows[0].scheduled_at).getTime()).toBe(new Date('2026-11-16T08:30').getTime());expect(rows[6].address).toBe('Résidence Les Pins; bât. B')
+    expect(rows.every((r:any)=>r.details!==null&&typeof r.details==='object')).toBe(true)})
   it('export CSV déclenche un téléchargement',async()=>{
     const click=vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(()=>{})
     visit('#/interventions');fireEvent.click(await screen.findByText('Exporter CSV'));expect(click).toHaveBeenCalledTimes(1)})
@@ -113,6 +129,9 @@ describe('stock',()=>{
     const q=within(row).getByDisplayValue('1');fireEvent.change(q,{target:{value:'12'}});fireEvent.blur(q)
     await waitFor(()=>expect(last()).toMatchObject({table:'stock_items',op:'update',args:[{qty:12}]}))
     fireEvent.click(within(row).getByText('Supprimer'));await waitFor(()=>expect(last()).toMatchObject({op:'delete'}))})
+  it('quantité illisible → message, rien n\'est envoyé (pas de remise à 0)',async()=>{
+    visit('#/stock');const row=(await screen.findByText('Vanne')).closest('tr')!,q=within(row).getByDisplayValue('1');fireEvent.change(q,{target:{value:'2,5'}});fireEvent.blur(q)
+    await text(/Quantité invalide/);expect(fx.writes).toEqual([])})
 })
 describe('documents : bouton Ouvrir',()=>{
   it('ouvre le fichier (lien signé)',async()=>{
