@@ -2,7 +2,7 @@ import {describe,it,expect} from 'vitest'
 import {readFileSync} from 'node:fs'
 import {join} from 'node:path'
 import readXlsxFile from 'read-excel-file/node'
-import {parseCsv,parseDate,toRecords} from '../src/lib/csv'
+import {cellText,parseCsv,parseDate,toRecords} from '../src/lib/csv'
 const file=(n:string)=>join(process.cwd(),'test-data',n)   // chemins compatibles Windows
 const check=(recs:ReturnType<typeof toRecords>)=>{
   expect(recs).toHaveLength(9)
@@ -15,6 +15,6 @@ const check=(recs:ReturnType<typeof toRecords>)=>{
 describe('fichiers de test fournis',()=>{
   it('CSV (UTF-8 avec BOM, ;)',()=>check(toRecords(parseCsv(readFileSync(file('interventions-test.csv'),'utf8')))))
   it('XLSX (vraies dates Excel)',async()=>{
-    const rows=(await readXlsxFile(file('interventions-test.xlsx'))).map(r=>r.map(c=>c instanceof Date?c.toLocaleDateString('sv'):String(c??'')))
+    const rows=(await readXlsxFile(file('interventions-test.xlsx'))).map(r=>r.map(cellText))
     check(toRecords(rows))})
 })
